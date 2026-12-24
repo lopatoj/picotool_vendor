@@ -3,6 +3,15 @@
 # (jazzy/noble + lyrical/resolute, amd64 + arm64), attaches them to the
 # GitHub release, and tells lopatoj/apt to publish them.
 #
+# Debian revision (the N in x.y.z-N) is picked automatically: one more than the
+# highest revision already attached to this tag's GitHub release, or 1 for a new tag.
+# So a packaging-only fix is just: commit, then move the tag and push it again:
+#   git tag -f 2.3.1 && git push -f origin 2.3.1      -> builds 2.3.1-2
+#
+# Manual runs (Actions -> Run workflow) default to a dry run: build + upload
+# artifacts, no release/publish. Start one on a tag and untick dry_run to release;
+# set debian_inc to override the automatic revision.
+#
 # Needs secret APT_DISPATCH_TOKEN: fine-grained PAT with access to
 # lopatoj/apt, permission "Contents: Read and write".
 name: Release .debs
@@ -10,13 +19,51 @@ name: Release .debs
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"] # catkin_prepare_release tags, e.g. 2.0.3
-  workflow_dispatch: # dry run: builds, uploads artifacts, skips release
+  workflow_dispatch:
+    inputs:
+      debian_inc:
+        description: Debian revision override (blank = automatic)
+        default: ""
+      dry_run:
+        description: Build only; don't attach to the release or publish to apt
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
+  revision:
+    runs-on: ubuntu-latest
+    outputs:
+      debian_inc: ${{ steps.pick.outputs.debian_inc }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERRIDE: ${{ inputs.debian_inc }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${OVERRIDE:-}" ]]; then
+            inc=$OVERRIDE
+          elif [[ $IS_TAG != true ]]; then
+            inc=1   # branch dry run
+          else
+            # Highest N among existing assets named *_<tag>-N<codename>_*.deb; none -> 0
+            max=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+                    --jq '.assets[].name' 2>/dev/null \
+                  | grep -oP "_\Q$TAG\E-\K[0-9]+(?=[a-z]+_)" \
+                  | sort -n | tail -1 || true)
+            inc=$(( ${max:-0} + 1 ))
+          fi
+          if ! [[ $inc =~ ^[0-9]+$ ]]; then echo "::error::debian_inc must be a number"; exit 1; fi
+          echo "Debian revision: $inc"
+          echo "debian_inc=$inc" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: revision
     strategy:
       fail-fast: false
       matrix:
@@ -63,10 +110,12 @@ jobs:
           # so test-only deps (e.g. unity) aren't needed here. Run tests in a separate CI job.
           export DEB_BUILD_OPTIONS=nocheck
 
+          debian_inc="${{ needs.revision.outputs.debian_inc }}"
+
           # Build in dependency order; install each so the next can build against it
           mkdir -p out
           for pkg in $(colcon list --base-paths src --topological-order --paths-only); do
-            (cd "$pkg" && bloom-generate rosdebian --ros-distro "$ROS_DISTRO" && fakeroot debian/rules binary)
+            (cd "$pkg" && bloom-generate rosdebian --ros-distro "$ROS_DISTRO" -i "$debian_inc" && fakeroot debian/rules binary)
             parent=$(realpath "$(dirname "$pkg")")
             shopt -s nullglob
             debs=("$parent"/*.deb)
@@ -83,8 +132,11 @@ jobs:
           path: out/*.deb
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [revision, build]
+    # Tag pushes always release; manual runs only when started on a tag with dry_run unticked
+    if: >-
+      startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name == 'push' || !inputs.dry_run)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -106,8 +158,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.APT_DISPATCH_TOKEN }}
           TAG: ${{ github.ref_name }}
+          DEBIAN_INC: ${{ needs.revision.outputs.debian_inc }}
         run: |
           gh api repos/lopatoj/apt/dispatches \
             -f event_type=package-released \
             -f "client_payload[repo]=$GITHUB_REPOSITORY" \
-            -f "client_payload[tag]=$TAG"
+            -f "client_payload[tag]=$TAG" \
+            -f "client_payload[debian_inc]=$DEBIAN_INC"
