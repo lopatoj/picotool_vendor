@@ -26,6 +26,8 @@ else()
   set(PICOTOOL_SATISFIED FALSE)
 endif()
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
 ament_vendor(picotool_vendor
   VCS_URL     https://github.com/raspberrypi/picotool.git
   VCS_VERSION 2.3.1
