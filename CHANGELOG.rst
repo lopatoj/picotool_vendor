@@ -4,6 +4,9 @@ Changelog for package picotool_vendor
 
 Forthcoming
 -----------
+* Fix usb
+* Contributors: Justin Lopato
+
 * Update CMakeLists.txt
 * Contributors: Justin Lopato
 
